@@ -3,3 +3,4 @@ geopy==2.4.1
 xmltodict
 voluptuous
 dotenv
+httpx[http2]>=0.27

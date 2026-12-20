@@ -3,6 +3,8 @@
 # This is an official data source for Home Assistant users from Finelly
 import logging
 
+import httpx
+
 from geopy import (
     distance,
     point
@@ -22,6 +24,22 @@ from pyfuelprices.sources import Source
 from .const import ANWB_API_BASE
 
 _LOGGER = logging.getLogger(__name__)
+
+# The ANWB POI API only serves the current fuel prices to requests that look
+# like the mobile website: HTTP/2 with the iPhone-Safari User-Agent, an ANWB
+# Origin header and the Sec-Fetch-* headers. Over HTTP/1.1 (aiohttp) the API
+# returns a stale price set (20-12-2026: Tango 2.149 instead of 1.989).
+ANWB_REQUEST_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) "
+        "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.6 "
+        "Mobile/15E148 Safari/604.1"
+    ),
+    "Origin": "https://www.anwb.nl",
+    "Sec-Fetch-Dest": "empty",
+    "Sec-Fetch-Mode": "cors",
+    "Sec-Fetch-Site": "cross-site",
+}
 
 class ANWBOnderwegDataSource(Source):
     """Core ANWB onderweg source."""
@@ -49,20 +67,35 @@ class ANWBOnderwegDataSource(Source):
         return f"{ANWB_API_BASE}&bounding-box-filter={min_lat}%2C{min_lon}%2C{max_lat}%2C{max_lon}"
 
     async def update_area(self, area: dict) -> bool:
-        """Update a given area."""
-        response = await self._client_session.get(
-            url=self._build_request_url(
-                lat=area[PROP_AREA_LAT],
-                long=area[PROP_AREA_LONG],
-                radius=area[PROP_AREA_RADIUS]
-            )
+        """Update a given area.
+
+        Uses httpx with HTTP/2 instead of the shared aiohttp session: the ANWB
+        API only returns the current prices over HTTP/2 with the mobile
+        browser headers (see ANWB_REQUEST_HEADERS).
+        """
+        url = self._build_request_url(
+            lat=area[PROP_AREA_LAT],
+            long=area[PROP_AREA_LONG],
+            radius=area[PROP_AREA_RADIUS]
         )
-        if response is None:
+        try:
+            async with httpx.AsyncClient(
+                http2=True,
+                timeout=httpx.Timeout(self._timeout or 30),
+                headers=ANWB_REQUEST_HEADERS,
+                follow_redirects=True,
+            ) as client:
+                response = await client.get(url)
+        except httpx.HTTPError as err:
+            _LOGGER.error("Error communicating with ANWB onderweg API: %s", err)
             return False
-        if not response.ok:
-            _LOGGER.error("Error communicating with ANWB onderweg API.")
+        if response.status_code != 200:
+            _LOGGER.error(
+                "Error communicating with ANWB onderweg API (HTTP %s).",
+                response.status_code
+            )
             return False
-        await self.parse_response(await response.json())
+        await self.parse_response(response.json())
         return True
 
     async def search_sites(self, coordinates, radius: float) -> list[dict]:
